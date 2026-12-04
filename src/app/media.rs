@@ -445,3 +445,33 @@ pub fn move_file(from: &Path, to: &Path) -> Result<(), String> {
 pub fn temp_video_path() -> PathBuf {
     temp_path("video.mp4")
 }
+
+/// Decode a file's audio track to interleaved stereo f32 samples (None if it has no audio).
+pub fn decode_audio(path: &Path, rate: u32) -> Option<Vec<f32>> {
+    let ffmpeg = find_ffmpeg()?;
+    let out = ffmpeg_cmd(&ffmpeg)
+        .arg("-i")
+        .arg(path)
+        .args([
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            &rate.to_string(),
+            "-f",
+            "f32le",
+            "-",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 8 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
+}

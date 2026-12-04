@@ -18,6 +18,21 @@ const OUTPUT_SIZE: u32 = 768;
 /// Refinement passes for every frame after the first.
 const FOLLOW_UP_GENERATIONS: usize = 14;
 
+/// A finished obamified video, kept in memory so it can be played in the app.
+pub struct VideoResult {
+    /// The encoded MP4 (with audio) in a temp folder, ready to be saved.
+    pub mp4: PathBuf,
+    pub side: u32,
+    pub fps: f32,
+    /// Raw RGB frames, side*side*3 bytes each.
+    pub frames: Vec<Vec<u8>>,
+    /// Interleaved stereo f32 samples at AUDIO_RATE.
+    pub audio: Option<Vec<f32>>,
+    pub name: String,
+}
+
+pub const AUDIO_RATE: u32 = 44100;
+
 #[derive(Clone)]
 pub enum VideoStatus {
     Running {
@@ -26,14 +41,14 @@ pub enum VideoStatus {
         preview: Option<(u32, Vec<u8>)>,
         preview_version: u64,
     },
-    Done(PathBuf),
+    Done(Arc<VideoResult>),
     Error(String),
     Cancelled,
 }
 
 pub struct VideoJobSpec {
     pub input: PathBuf,
-    pub output: PathBuf,
+    pub name: String,
     /// Size the source was scaled to for the crop preview (keeps the same aspect ratio).
     pub frame_size: (u32, u32),
     pub fps: f32,
@@ -70,7 +85,7 @@ impl VideoJob {
             move || {
                 let result = run(spec, fps, &status, &cancel);
                 let final_status = match result {
-                    Ok(Some(path)) => VideoStatus::Done(path),
+                    Ok(Some(result)) => VideoStatus::Done(Arc::new(result)),
                     Ok(None) => VideoStatus::Cancelled,
                     Err(e) => VideoStatus::Error(e),
                 };
@@ -196,7 +211,7 @@ fn run(
     fps: f32,
     status: &Mutex<VideoStatus>,
     cancel: &AtomicBool,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<VideoResult>, String> {
     let settings = &spec.settings;
     let side = settings.sidelen;
     let mut solver = FrameSolver::new(settings)?;
@@ -216,6 +231,7 @@ fn run(
         Some((&spec.input, Some(spec.max_seconds))),
     )?;
 
+    let mut frames: Vec<Vec<u8>> = vec![];
     let mut frame_idx = 0u32;
     while let Some(frame) = reader.next_frame() {
         if cancel.load(Ordering::Relaxed) {
@@ -237,9 +253,10 @@ fn run(
         {
             *frame = frame_idx;
             *tf = (*tf).max(frame_idx);
-            *preview = Some((side, out));
+            *preview = Some((side, out.clone()));
             *preview_version += 1;
         }
+        frames.push(out);
     }
     drop(reader);
 
@@ -248,6 +265,13 @@ fn run(
         return Err("couldn't read any frames from this video".into());
     }
     writer.finish()?;
-    media::move_file(&temp_out, &spec.output)?;
-    Ok(Some(spec.output))
+    let audio = media::decode_audio(&temp_out, AUDIO_RATE);
+    Ok(Some(VideoResult {
+        mp4: temp_out,
+        side,
+        fps,
+        frames,
+        audio,
+        name: spec.name,
+    }))
 }

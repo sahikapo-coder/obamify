@@ -5,6 +5,8 @@ mod gui;
 mod media;
 mod morph_sim;
 mod preset;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_player;
 
 #[cfg(target_arch = "wasm32")]
 pub use crate::app::calculate::worker::worker_entry;

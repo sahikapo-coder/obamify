@@ -7,7 +7,7 @@ revolutionary new technology that turns any image into obama
 # Video + any-image fork
 
 This fork adds (desktop app only):
-- **Video in → Obama video out**: click *obamify image or video* and pick a video. Every frame is rearranged into the target, the original audio is kept, and the result is saved as an MP4.
+- **Video in → Obama video out**: click *obamify image or video* and pick a video. Every frame is rearranged into the target (tick *show preview* to watch it happen). The result plays right in the app with its original audio, and *save video* exports it as an MP4.
 - **Save mp4**: export the morph animation as a 720p MP4 next to the existing *save gif*.
 - **Any image type**: HEIC/HEIF (iPhone photos), AVIF, TIFF, BMP, RAW and more open directly, with photo rotation applied.
 

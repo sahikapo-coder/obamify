@@ -64,6 +64,10 @@ pub(crate) struct GuiState {
     video_job: Option<calculate::video::VideoJob>,
     #[cfg(not(target_arch = "wasm32"))]
     video_preview: Option<(u64, TextureHandle)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_show_preview: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_player: Option<crate::app::video_player::VideoPlayer>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,6 +111,10 @@ impl GuiState {
             video_job: None,
             #[cfg(not(target_arch = "wasm32"))]
             video_preview: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_show_preview: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_player: None,
         }
     }
 
@@ -1342,42 +1350,22 @@ fn video_options_gui(ui: &mut egui::Ui, video: &mut VideoSource) {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ObamifyApp {
-    /// If the chosen source is a video, ask where to save it and start processing.
-    /// Returns true when the start button was handled here.
+    /// If the chosen source is a video, start processing it. The result opens in the
+    /// in-app player, where it can be saved. Returns true when the start button was handled here.
     fn start_video_job_from_config(&mut self) -> bool {
         let Some(video) = self.gui.video_source.clone() else {
             return false;
         };
-        let Some((_, settings, _)) = self.gui.configuring_generation.as_ref() else {
+        let Some((img, settings, _)) = self.gui.configuring_generation.take() else {
             return false;
         };
-        let safe_name: String = settings
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let Some(output) = rfd::FileDialog::new()
-            .set_title("save obamified video")
-            .add_filter("mp4 video", &["mp4"])
-            .set_file_name(format!("obamify_{safe_name}.mp4"))
-            .save_file()
-        else {
-            return true; // keep the settings window open
-        };
-
-        let (img, settings, _) = self.gui.configuring_generation.take().unwrap();
         self.gui.saved_config = Some((img, settings.clone()));
         self.gui.video_preview = None;
+        self.gui.video_player = None;
         self.gui.video_job = Some(calculate::video::VideoJob::start(
             calculate::video::VideoJobSpec {
                 input: video.path.clone(),
-                output,
+                name: settings.name.clone(),
                 frame_size: video.frame_size,
                 fps: video.fps,
                 duration: video.duration,
@@ -1390,20 +1378,27 @@ impl ObamifyApp {
 
     fn video_job_modal(&mut self, ctx: &egui::Context) {
         use calculate::video::VideoStatus;
+
+        if let Some(player) = &mut self.gui.video_player {
+            if !player.show(ctx) {
+                self.gui.video_player = None;
+            }
+        }
+
         let Some(job) = &self.gui.video_job else {
             return;
         };
         let status = job.status.lock().unwrap().clone();
         let mut close = false;
-        Modal::new("video_job".into()).show(ctx, |ui| {
-            ui.set_min_width(260.0);
-            match status {
-                VideoStatus::Running {
-                    frame,
-                    total_frames,
-                    preview,
-                    preview_version,
-                } => {
+        match status {
+            VideoStatus::Running {
+                frame,
+                total_frames,
+                preview,
+                preview_version,
+            } => {
+                Modal::new("video_job".into()).show(ctx, |ui| {
+                    ui.set_width(280.0);
                     if job.cancel.load(Ordering::Relaxed) {
                         ui.label("cancelling...");
                     } else if frame == 0 {
@@ -1413,55 +1408,56 @@ impl ObamifyApp {
                             "obamifying video... frame {frame} / {total_frames}"
                         ));
                     }
-                    if let Some((side, data)) = preview {
-                        let stale = self
-                            .gui
-                            .video_preview
-                            .as_ref()
-                            .is_none_or(|(v, _)| *v != preview_version);
-                        if stale {
-                            let tex = ctx.load_texture(
-                                "video_preview",
-                                egui::ColorImage::from_rgb([side as usize, side as usize], &data),
-                                egui::TextureOptions::NEAREST,
-                            );
-                            self.gui.video_preview = Some((preview_version, tex));
-                        }
-                    }
-                    if let Some((_, tex)) = &self.gui.video_preview {
-                        ui.add(
-                            egui::Image::from_texture(tex)
-                                .fit_to_exact_size(egui::vec2(256.0, 256.0)),
-                        );
-                    }
                     ui.add(
                         egui::ProgressBar::new(frame as f32 / total_frames.max(1) as f32)
                             .show_percentage(),
                     );
+                    ui.checkbox(&mut self.gui.video_show_preview, "show preview");
+                    if self.gui.video_show_preview {
+                        if let Some((side, data)) = preview {
+                            let stale = self
+                                .gui
+                                .video_preview
+                                .as_ref()
+                                .is_none_or(|(v, _)| *v != preview_version);
+                            if stale {
+                                let tex = ctx.load_texture(
+                                    "video_preview",
+                                    egui::ColorImage::from_rgb(
+                                        [side as usize, side as usize],
+                                        &data,
+                                    ),
+                                    egui::TextureOptions::NEAREST,
+                                );
+                                self.gui.video_preview = Some((preview_version, tex));
+                            }
+                        }
+                        if let Some((_, tex)) = &self.gui.video_preview {
+                            ui.add(
+                                egui::Image::from_texture(tex)
+                                    .fit_to_exact_size(egui::vec2(256.0, 256.0)),
+                            );
+                        }
+                    }
                     if ui.button("cancel").clicked() {
                         job.cancel.store(true, Ordering::Relaxed);
                     }
-                }
-                VideoStatus::Done(path) => {
-                    ui.label("video saved!");
-                    ui.horizontal(|ui| {
-                        if ui.button("open file").clicked() {
-                            opener::reveal(&path).ok();
-                        }
-                        if ui.button("close").clicked() {
-                            close = true;
-                        }
-                    });
-                }
-                VideoStatus::Error(err) => {
+                });
+            }
+            VideoStatus::Done(result) => {
+                self.gui.video_player = Some(crate::app::video_player::VideoPlayer::new(result));
+                close = true;
+            }
+            VideoStatus::Error(err) => {
+                Modal::new("video_job".into()).show(ctx, |ui| {
                     ui.label(format!("error: {err}"));
                     if ui.button("close").clicked() {
                         close = true;
                     }
-                }
-                VideoStatus::Cancelled => close = true,
+                });
             }
-        });
+            VideoStatus::Cancelled => close = true,
+        }
         if close {
             self.gui.video_job = None;
             self.gui.video_preview = None;
