@@ -10,7 +10,7 @@ permissions:
 
 jobs:
     mac:
-        runs-on: macos-latest # Apple Silicon
+        runs-on: macos-15-intel # cross-compiles the Apple Silicon app (arm64 runners are often at capacity)
         steps:
             - uses: actions/checkout@v4
 
@@ -32,12 +32,8 @@ jobs:
                     https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip
                   unzip -o ffmpeg.zip
                   chmod +x ffmpeg
-                  ./ffmpeg -hide_banner -version | head -1
-                  ./ffmpeg -hide_banner -encoders | grep -E "libx264|h264_videotoolbox" || true
-                  # make sure it can actually decode/encode a clip
-                  ./ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=128x128:duration=1 \
-                    -f lavfi -i sine=duration=1 -c:a aac -pix_fmt yuv420p -shortest test.mp4
-                  ls -la test.mp4
+                  file ffmpeg
+                  file ffmpeg | grep -q arm64
 
             - name: Package obamify.app
               shell: bash
@@ -75,6 +71,7 @@ jobs:
                   # ad-hoc sign so Apple Silicon will run it (after removing quarantine)
                   codesign --force --deep --sign - "$APPDIR"
                   codesign --verify --verbose "$APPDIR"
+                  file "$APPDIR/Contents/MacOS/obamify" | grep -q arm64
                   ditto -c -k --sequesterRsrc --keepParent "$APPDIR" dist/obamify-macos.zip
 
             - uses: actions/upload-artifact@v4
