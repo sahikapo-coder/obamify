@@ -22,7 +22,7 @@ jobs:
                       os_tag: linux
                       target: x86_64-unknown-linux-gnu
                       ext: ""
-                    - runner: macos-14
+                    - runner: macos-latest
                       os_tag: macos
                       target: aarch64-apple-darwin
                       ext: ""
