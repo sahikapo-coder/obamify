@@ -1,6 +1,8 @@
 mod calculate;
 mod gif_recorder;
 mod gui;
+#[cfg(not(target_arch = "wasm32"))]
+mod media;
 mod morph_sim;
 mod preset;
 

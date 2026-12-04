@@ -4,6 +4,15 @@ revolutionary new technology that turns any image into obama
 
 ![example](example.gif)
 
+# Video + any-image fork
+
+This fork adds (desktop app only):
+- **Video in → Obama video out**: click *obamify image or video* and pick a video. Every frame is rearranged into the target, the original audio is kept, and the result is saved as an MP4.
+- **Save mp4**: export the morph animation as a 720p MP4 next to the existing *save gif*.
+- **Any image type**: HEIC/HEIF (iPhone photos), AVIF, TIFF, BMP, RAW and more open directly, with photo rotation applied.
+
+The Mac build (with ffmpeg bundled) is on the [mac-latest release](../../releases/tag/mac-latest).
+
 # How to use
 
 **Use the ui at the top of the window to control the animation, choose between saved transformations, and generate new ones.** You can change the source image and target image, and choose how they are cropped to a square (tip: if both the images are faces, try making the eyes overlap). You can also change these advanced settings:

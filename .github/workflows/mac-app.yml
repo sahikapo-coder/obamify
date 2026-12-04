@@ -1,0 +1,95 @@
+name: Build Mac app (with video support)
+
+on:
+    push:
+        branches: [main]
+    workflow_dispatch:
+
+permissions:
+    contents: write # to publish the "mac-latest" release
+
+jobs:
+    mac:
+        runs-on: macos-14 # Apple Silicon
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  targets: aarch64-apple-darwin
+
+            - name: Build
+              run: cargo build --release --target aarch64-apple-darwin
+
+            - name: Download ffmpeg (static, Apple Silicon)
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  mkdir -p ffmpeg-dl && cd ffmpeg-dl
+                  curl -fL --retry 3 -o ffmpeg.zip \
+                    https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip \
+                  || curl -fL --retry 3 -o ffmpeg.zip \
+                    https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip
+                  unzip -o ffmpeg.zip
+                  chmod +x ffmpeg
+                  ./ffmpeg -hide_banner -version | head -1
+                  ./ffmpeg -hide_banner -encoders | grep -E "libx264|h264_videotoolbox" || true
+                  # make sure it can actually decode/encode a clip
+                  ./ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=128x128:duration=1 \
+                    -f lavfi -i sine=duration=1 -c:a aac -pix_fmt yuv420p -shortest test.mp4
+                  ls -la test.mp4
+
+            - name: Package obamify.app
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  APPDIR="dist/obamify.app"
+                  mkdir -p "$APPDIR/Contents/MacOS" "$APPDIR/Contents/Resources"
+                  cp target/aarch64-apple-darwin/release/obamify "$APPDIR/Contents/MacOS/obamify"
+                  cp ffmpeg-dl/ffmpeg "$APPDIR/Contents/MacOS/ffmpeg"
+                  chmod +x "$APPDIR/Contents/MacOS/"*
+                  if [ -f assets/macos/icon.icns ]; then
+                    cp assets/macos/icon.icns "$APPDIR/Contents/Resources/AppIcon.icns"
+                    ICON_LINE="<key>CFBundleIconFile</key><string>AppIcon</string>"
+                  else
+                    ICON_LINE=""
+                  fi
+                  VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+                  cat > "$APPDIR/Contents/Info.plist" <<PLIST
+                  <?xml version="1.0" encoding="UTF-8"?>
+                  <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                  <plist version="1.0">
+                  <dict>
+                    <key>CFBundleName</key><string>obamify</string>
+                    <key>CFBundleDisplayName</key><string>obamify</string>
+                    <key>CFBundleExecutable</key><string>obamify</string>
+                    <key>CFBundleIdentifier</key><string>com.obamify.video</string>
+                    <key>CFBundleVersion</key><string>${VERSION}</string>
+                    <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+                    <key>LSMinimumSystemVersion</key><string>11.0</string>
+                    <key>NSHighResolutionCapable</key><true/>
+                    ${ICON_LINE}
+                  </dict>
+                  </plist>
+                  PLIST
+                  # ad-hoc sign so Apple Silicon will run it (after removing quarantine)
+                  codesign --force --deep --sign - "$APPDIR"
+                  codesign --verify --verbose "$APPDIR"
+                  ditto -c -k --sequesterRsrc --keepParent "$APPDIR" dist/obamify-macos.zip
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: obamify-macos
+                  path: dist/obamify-macos.zip
+
+            - name: Publish "mac-latest" release
+              uses: softprops/action-gh-release@v2
+              with:
+                  tag_name: mac-latest
+                  name: obamify for Mac (video + any image type)
+                  body: |
+                      Download **obamify-macos.zip**, unzip it, move obamify.app to Applications, then run once in Terminal:
+                      `xattr -cr /Applications/obamify.app`
+                      Built from ${{ github.sha }}.
+                  files: dist/obamify-macos.zip
+                  make_latest: true

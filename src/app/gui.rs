@@ -9,9 +9,8 @@ use crate::app::calculate::ProgressMsg;
 use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
-use crate::app::gif_recorder::GIF_FRAMERATE;
-use crate::app::gif_recorder::GIF_RESOLUTION;
 use crate::app::gif_recorder::GifStatus;
+use crate::app::gif_recorder::RecordFormat;
 use crate::app::preset::Preset;
 use crate::app::preset::UnprocessedPreset;
 use eframe::App;
@@ -57,6 +56,24 @@ pub(crate) struct GuiState {
     error_message: Option<String>,
 
     has_obamified_once: bool,
+
+    /// Set when the chosen source is a video instead of a still image.
+    #[cfg(not(target_arch = "wasm32"))]
+    video_source: Option<VideoSource>,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_job: Option<calculate::video::VideoJob>,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_preview: Option<(u64, TextureHandle)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct VideoSource {
+    path: std::path::PathBuf,
+    fps: f32,
+    duration: Option<f32>,
+    frame_size: (u32, u32),
+    max_seconds: f32,
 }
 
 impl GuiState {
@@ -84,6 +101,12 @@ impl GuiState {
             current_preset,
             error_message: None,
             has_obamified_once,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_source: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_job: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_preview: None,
         }
     }
 
@@ -218,7 +241,7 @@ impl App for ObamifyApp {
                             self.gui.animate = false;
                         }
                         Ok(true) => {
-                            for _ in 0..(60 / GIF_FRAMERATE) {
+                            for _ in 0..self.gif_recorder.steps_per_frame() {
                                 self.sim.update(&mut self.seeds, self.size.0);
                             }
 
@@ -341,6 +364,8 @@ impl App for ObamifyApp {
                             });
                             ui.separator();
 
+                            let mut record_format = None;
+                            ui.horizontal(|ui| {
                             if ui
                                 .button(if self.reverse {
                                     "save reverse gif"
@@ -349,6 +374,22 @@ impl App for ObamifyApp {
                                 })
                                 .clicked()
                             {
+                                record_format = Some(RecordFormat::Gif);
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if ui
+                                .button(if self.reverse {
+                                    "save reverse mp4"
+                                } else {
+                                    "save mp4"
+                                })
+                                .clicked()
+                            {
+                                record_format = Some(RecordFormat::Mp4);
+                            }
+                            });
+                            if let Some(format) = record_format {
+                                self.gif_recorder.format = format;
                                 self.gif_recorder.status = GifStatus::Recording;
                                 self.gif_recorder.encoder = None;
                                 if let Err(err) = self
@@ -357,11 +398,8 @@ impl App for ObamifyApp {
                                 {
                                     self.gif_recorder.status = GifStatus::Error(err.to_string());
                                 } else {
-                                    self.resize_textures(
-                                        device,
-                                        (GIF_RESOLUTION, GIF_RESOLUTION),
-                                        false,
-                                    );
+                                    let res = self.gif_recorder.resolution();
+                                    self.resize_textures(device, (res, res), false);
                                     self.reset_sim(device, &rs.queue);
                                     self.gui.animate = true;
                                     for _ in 0..20 {
@@ -488,11 +526,11 @@ impl App for ObamifyApp {
                                         (200.0 + pulse * 55.0) as u8,
                                     );
 
-                                    let button = egui::Button::new("obamify new image")
+                                    let button = egui::Button::new(NEW_BUTTON_LABEL)
                                         .stroke(egui::Stroke::new(1.0, glow_color));
                                     ui.add(button)
                                 } else {
-                                    ui.button("obamify new image")
+                                    ui.button(NEW_BUTTON_LABEL)
                                 };
 
                                 if button_response.clicked() {
@@ -507,7 +545,8 @@ impl App for ObamifyApp {
                                         hide_icons();
                                     } else {
                                         prompt_image(
-                                            "choose image to obamify",
+                                            "choose image or video to obamify",
+                                            true,
                                             self,
                                             |name: String, mut img: SourceImg, app: &mut ObamifyApp| {
                                                 img = ensure_reasonable_size(img);
@@ -646,7 +685,8 @@ impl App for ObamifyApp {
 
                             if change_source {
                                 prompt_image(
-                                    "choose image to obamify",
+                                    "choose image or video to obamify",
+                                    true,
                                     self,
                                     |_, mut img: SourceImg, app: &mut ObamifyApp| {
                                         img = ensure_reasonable_size(img);
@@ -661,6 +701,7 @@ impl App for ObamifyApp {
                             } else if change_target {
                                 prompt_image(
                                     "choose custom target image",
+                                    false,
                                     self,
                                     |_, mut img: SourceImg, app: &mut ObamifyApp| {
                                         img = ensure_reasonable_size(img);
@@ -734,15 +775,26 @@ impl App for ObamifyApp {
                                         );
                                     });
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(video) = self.gui.video_source.as_mut() {
+                                ui.separator();
+                                video_options_gui(ui, video);
+                            }
                             ui.separator();
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .add(egui::Button::new(egui::RichText::new("start!").strong()))
                                     .clicked()
                                 {
-                                    if let Some((img, mut settings, _)) =
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let handled_video = self.start_video_job_from_config();
+                                    #[cfg(target_arch = "wasm32")]
+                                    let handled_video = false;
+                                    if let Some((img, mut settings, _)) = if handled_video {
+                                        None
+                                    } else {
                                         self.gui.configuring_generation.take()
-                                    {
+                                    } {
                                         self.gui.show_progress_modal(settings.id);
                                         self.gui.saved_config =
                                             Some((img.clone(), settings.clone()));
@@ -916,7 +968,7 @@ impl App for ObamifyApp {
                 |ui| {
                     match self.gif_recorder.status.clone() {
                         GifStatus::Recording => {
-                            ui.label("recording gif...");
+                            ui.label(format!("recording {}...", self.gif_recorder.format_name()));
                             if ui.button("cancel").clicked() {
                                 self.stop_recording_gif(device, &rs.queue);
                                 self.gui.animate = false;
@@ -933,7 +985,7 @@ impl App for ObamifyApp {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         GifStatus::Complete(path) => {
-                            ui.label("gif saved!");
+                            ui.label(format!("{} saved!", self.gif_recorder.format_name()));
                             ui.horizontal(|ui| {
                                 if ui.button("open file").clicked() {
                                     opener::reveal(path).ok();
@@ -953,6 +1005,9 @@ impl App for ObamifyApp {
                 },
             );
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.video_job_modal(ctx);
+
         if let Some(err) = &self.gui.error_message {
             let mut close = false;
             Window::new("error")
@@ -1166,6 +1221,7 @@ impl App for ObamifyApp {
 
 fn prompt_image(
     title: &'static str,
+    #[allow(unused_variables)] allow_video: bool,
     app: &mut ObamifyApp,
     callback: impl FnOnce(String, image::RgbImage, &mut ObamifyApp) + 'static,
 ) {
@@ -1201,18 +1257,214 @@ fn prompt_image(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(file) = rfd::FileDialog::new()
-            .set_title(title)
-            .add_filter("image files", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        {
+        use crate::app::media;
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if allow_video {
+            let all: Vec<&str> = media::IMAGE_EXTENSIONS
+                .iter()
+                .chain(media::VIDEO_EXTENSIONS)
+                .copied()
+                .collect();
+            dialog = dialog
+                .add_filter("images and videos", &all)
+                .add_filter("images", media::IMAGE_EXTENSIONS)
+                .add_filter("videos", media::VIDEO_EXTENSIONS);
+        } else {
+            dialog = dialog.add_filter("images", media::IMAGE_EXTENSIONS);
+        }
+        if let Some(file) = dialog.pick_file() {
             let name =
                 get_default_preset_name(file.file_name().unwrap().to_string_lossy().to_string());
 
-            match image::open(file) {
-                Ok(img) => callback(name, img.to_rgb8(), app),
-                Err(e) => app.gui.show_error(format!("failed to load image: {}", e)),
+            if allow_video && media::is_video_path(&file) {
+                match media::probe_video(&file) {
+                    Ok(info) => {
+                        let img = ensure_reasonable_size(info.first_frame);
+                        let frame_size = img.dimensions();
+                        let max_seconds = info.duration.unwrap_or(10.0).clamp(0.5, 15.0);
+                        callback(name, img, app);
+                        app.gui.video_source = Some(VideoSource {
+                            path: file,
+                            fps: info.fps,
+                            duration: info.duration,
+                            frame_size,
+                            max_seconds,
+                        });
+                    }
+                    Err(e) => app.gui.show_error(format!("failed to load video: {}", e)),
+                }
+            } else {
+                match media::load_image_any(&file) {
+                    Ok(img) => {
+                        callback(name, img, app);
+                        if allow_video {
+                            app.gui.video_source = None;
+                        }
+                    }
+                    Err(e) => app.gui.show_error(format!("failed to load image: {}", e)),
+                }
             }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const NEW_BUTTON_LABEL: &str = "obamify image or video";
+#[cfg(target_arch = "wasm32")]
+const NEW_BUTTON_LABEL: &str = "obamify new image";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn video_options_gui(ui: &mut egui::Ui, video: &mut VideoSource) {
+    let file_name = video
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    ui.label(format!("🎬 video: {file_name}"));
+    let full = video.duration.unwrap_or(120.0).max(0.5);
+    let max_len = full.min(120.0);
+    ui.add(
+        egui::Slider::new(&mut video.max_seconds, 0.5..=max_len)
+            .text("seconds to process")
+            .suffix("s"),
+    );
+    let fps = video.fps.min(calculate::video::MAX_VIDEO_FPS);
+    ui.label(
+        egui::RichText::new(format!(
+            "{} frames at {:.0} fps. every frame gets obamified, so longer clips and higher resolution take longer.",
+            (video.max_seconds * fps).ceil() as u32,
+            fps
+        ))
+        .small()
+        .weak(),
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ObamifyApp {
+    /// If the chosen source is a video, ask where to save it and start processing.
+    /// Returns true when the start button was handled here.
+    fn start_video_job_from_config(&mut self) -> bool {
+        let Some(video) = self.gui.video_source.clone() else {
+            return false;
+        };
+        let Some((_, settings, _)) = self.gui.configuring_generation.as_ref() else {
+            return false;
+        };
+        let safe_name: String = settings
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let Some(output) = rfd::FileDialog::new()
+            .set_title("save obamified video")
+            .add_filter("mp4 video", &["mp4"])
+            .set_file_name(format!("obamify_{safe_name}.mp4"))
+            .save_file()
+        else {
+            return true; // keep the settings window open
+        };
+
+        let (img, settings, _) = self.gui.configuring_generation.take().unwrap();
+        self.gui.saved_config = Some((img, settings.clone()));
+        self.gui.video_preview = None;
+        self.gui.video_job = Some(calculate::video::VideoJob::start(
+            calculate::video::VideoJobSpec {
+                input: video.path.clone(),
+                output,
+                frame_size: video.frame_size,
+                fps: video.fps,
+                duration: video.duration,
+                max_seconds: video.max_seconds,
+                settings,
+            },
+        ));
+        true
+    }
+
+    fn video_job_modal(&mut self, ctx: &egui::Context) {
+        use calculate::video::VideoStatus;
+        let Some(job) = &self.gui.video_job else {
+            return;
+        };
+        let status = job.status.lock().unwrap().clone();
+        let mut close = false;
+        Modal::new("video_job".into()).show(ctx, |ui| {
+            ui.set_min_width(260.0);
+            match status {
+                VideoStatus::Running {
+                    frame,
+                    total_frames,
+                    preview,
+                    preview_version,
+                } => {
+                    if job.cancel.load(Ordering::Relaxed) {
+                        ui.label("cancelling...");
+                    } else if frame == 0 {
+                        ui.label("obamifying the first frame...");
+                    } else {
+                        ui.label(format!(
+                            "obamifying video... frame {frame} / {total_frames}"
+                        ));
+                    }
+                    if let Some((side, data)) = preview {
+                        let stale = self
+                            .gui
+                            .video_preview
+                            .as_ref()
+                            .is_none_or(|(v, _)| *v != preview_version);
+                        if stale {
+                            let tex = ctx.load_texture(
+                                "video_preview",
+                                egui::ColorImage::from_rgb([side as usize, side as usize], &data),
+                                egui::TextureOptions::NEAREST,
+                            );
+                            self.gui.video_preview = Some((preview_version, tex));
+                        }
+                    }
+                    if let Some((_, tex)) = &self.gui.video_preview {
+                        ui.add(
+                            egui::Image::from_texture(tex)
+                                .fit_to_exact_size(egui::vec2(256.0, 256.0)),
+                        );
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(frame as f32 / total_frames.max(1) as f32)
+                            .show_percentage(),
+                    );
+                    if ui.button("cancel").clicked() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                VideoStatus::Done(path) => {
+                    ui.label("video saved!");
+                    ui.horizontal(|ui| {
+                        if ui.button("open file").clicked() {
+                            opener::reveal(&path).ok();
+                        }
+                        if ui.button("close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                VideoStatus::Error(err) => {
+                    ui.label(format!("error: {err}"));
+                    if ui.button("close").clicked() {
+                        close = true;
+                    }
+                }
+                VideoStatus::Cancelled => close = true,
+            }
+        });
+        if close {
+            self.gui.video_job = None;
+            self.gui.video_preview = None;
         }
     }
 }

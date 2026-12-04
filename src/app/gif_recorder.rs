@@ -14,6 +14,19 @@ pub const GIF_MAX_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 pub const GIF_SPEED: f32 = 1.5;
 pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
 
+pub const MP4_FRAMERATE: u32 = 30;
+pub const MP4_RESOLUTION: u32 = 720;
+/// Same playback speed as the gif: 60 sim steps/s * GIF_SPEED / MP4_FRAMERATE
+pub const MP4_STEPS_PER_FRAME: u32 = 3;
+pub const MP4_FRAMES: u32 = 330;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RecordFormat {
+    Gif,
+    #[cfg(not(target_arch = "wasm32"))]
+    Mp4,
+}
+
 #[derive(Clone, Debug)]
 pub enum GifStatus {
     None,
@@ -47,6 +60,9 @@ pub struct GifRecorder {
     pub frame_count: u32,
     inflight: Option<InFlight>,
     should_stop: bool,
+    pub format: RecordFormat,
+    #[cfg(not(target_arch = "wasm32"))]
+    mp4: Option<crate::app::media::Mp4Writer>,
 }
 
 impl GifRecorder {
@@ -59,6 +75,33 @@ impl GifRecorder {
             frame_count: 0,
             inflight: None,
             should_stop: false,
+            format: RecordFormat::Gif,
+            #[cfg(not(target_arch = "wasm32"))]
+            mp4: None,
+        }
+    }
+
+    pub fn resolution(&self) -> u32 {
+        match self.format {
+            RecordFormat::Gif => GIF_RESOLUTION,
+            #[cfg(not(target_arch = "wasm32"))]
+            RecordFormat::Mp4 => MP4_RESOLUTION,
+        }
+    }
+
+    pub fn steps_per_frame(&self) -> u32 {
+        match self.format {
+            RecordFormat::Gif => 60 / GIF_FRAMERATE,
+            #[cfg(not(target_arch = "wasm32"))]
+            RecordFormat::Mp4 => MP4_STEPS_PER_FRAME,
+        }
+    }
+
+    pub fn format_name(&self) -> &'static str {
+        match self.format {
+            RecordFormat::Gif => "gif",
+            #[cfg(not(target_arch = "wasm32"))]
+            RecordFormat::Mp4 => "mp4",
         }
     }
 
@@ -76,8 +119,8 @@ impl GifRecorder {
                 let slice = inflight.buffer.slice(..);
                 let mapped = slice.get_mapped_range();
                 // Remove row padding
-                let width = GIF_RESOLUTION;
-                let height = GIF_RESOLUTION;
+                let width = self.resolution();
+                let height = self.resolution();
                 let bpp = 4u32; // RGBA8
                 let unpadded_bytes_per_row = width * bpp;
                 let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256
@@ -103,6 +146,11 @@ impl GifRecorder {
 
     pub fn try_write_frame(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(rgba) = self.poll_inflight() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(writer) = &mut self.mp4 {
+                writer.write_frame(&rgba)?;
+                return Ok(true);
+            }
             if let Some(encoder) = &mut self.encoder {
                 let nq = self.palette.as_ref().unwrap();
                 let pixels: Vec<u8> = rgba
@@ -138,6 +186,22 @@ impl GifRecorder {
         &mut self,
         active_colors: &[SeedColor],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.format == RecordFormat::Mp4 {
+            let res = MP4_RESOLUTION;
+            self.mp4 = Some(crate::app::media::Mp4Writer::create(
+                &crate::app::media::temp_video_path(),
+                res,
+                res,
+                MP4_FRAMERATE as f32,
+                crate::app::media::PixelFormat::Rgba,
+                None,
+                None,
+            )?);
+            self.frame_count = 0;
+            self.status = GifStatus::Recording;
+            return Ok(());
+        }
         let colors = active_colors
             .iter()
             .flat_map(|s| {
@@ -161,6 +225,30 @@ impl GifRecorder {
     }
 
     pub fn finish(&mut self, name: String) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = self.mp4.take() {
+            match writer.finish() {
+                Ok(temp) => {
+                    let file = rfd::FileDialog::new()
+                        .set_title("save mp4")
+                        .add_filter("mp4 video", &["mp4"])
+                        .set_file_name(format!("{}.mp4", name))
+                        .save_file();
+                    match file {
+                        Some(path) => match crate::app::media::move_file(&temp, &path) {
+                            Ok(()) => self.status = GifStatus::Complete(path),
+                            Err(e) => self.status = GifStatus::Error(e),
+                        },
+                        None => {
+                            std::fs::remove_file(&temp).ok();
+                            return false;
+                        }
+                    }
+                }
+                Err(e) => self.status = GifStatus::Error(e),
+            }
+            return true;
+        }
         match (
             self.status.clone(),
             self.encoder.take().unwrap().into_inner(),
@@ -220,9 +308,17 @@ impl GifRecorder {
         self.frame_count = 0;
         self.inflight = None;
         self.id += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = self.mp4.take() {
+            writer.cancel();
+        }
     }
 
     pub fn should_stop(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.format == RecordFormat::Mp4 {
+            return self.frame_count >= MP4_FRAMES;
+        }
         if self.frame_count < GIF_MIN_FRAMES {
             false
         } else if self.frame_count >= GIF_MAX_FRAMES {
