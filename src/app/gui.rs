@@ -8,6 +8,7 @@ use crate::app::calculate;
 use crate::app::calculate::ProgressMsg;
 use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
+use crate::app::calculate::util::Placement;
 use crate::app::calculate::util::SourceImg;
 use crate::app::gif_recorder::GifStatus;
 use crate::app::gif_recorder::RecordFormat;
@@ -34,6 +35,10 @@ struct GuiImageCache {
     source_preview: Option<egui::TextureHandle>,
     target_preview: Option<egui::TextureHandle>,
     overlap_preview: Option<egui::TextureHandle>,
+    /// Big source image for positioning the target, keyed by what it was made from.
+    placement_source: Option<(u64, egui::TextureHandle)>,
+    /// Outline drawing of the target, keyed by what it was made from.
+    contour: Option<(u64, egui::TextureHandle)>,
 }
 
 pub(crate) struct GuiState {
@@ -601,6 +606,8 @@ impl App for ObamifyApp {
         if self.gui.configuring_generation.is_some() {
             Window::new("obamification settings")
                 .max_width(screen_width.min(400.0) * 0.8)
+                .vscroll(true)
+                .max_height(ctx.screen_rect().height() * 0.85)
                 //.max_height(500.0)
                 .resizable(false)
                 .collapsible(false)
@@ -690,6 +697,13 @@ impl App for ObamifyApp {
                                     }
                                 },
                             );
+
+                            if let Some((source_img, settings, cache)) =
+                                self.gui.configuring_generation.as_mut()
+                            {
+                                ui.separator();
+                                placement_gui(ui, source_img, settings, cache, max_w);
+                            }
 
                             if change_source {
                                 prompt_image(
@@ -1492,7 +1506,14 @@ fn image_overlap_preview(
         || cache.target_preview.is_none()
     {
         let src_img = settings.source_crop_scale.apply(source_img, 64);
-        let tgt_img = settings.target_crop_scale.apply(get_raw_target, 64);
+        let tgt_img = if settings.placement.is_some() {
+            settings
+                .get_target_for_source(&src_img)
+                .map(|(t, _)| t)
+                .unwrap_or_else(|_| settings.target_crop_scale.apply(get_raw_target, 64))
+        } else {
+            settings.target_crop_scale.apply(get_raw_target, 64)
+        };
         let blended = blend_rgb_images(&src_img, &tgt_img, blend);
         let p = ui.ctx().load_texture(
             arg,
@@ -1505,6 +1526,211 @@ fn image_overlap_preview(
         cache.overlap_preview.as_ref().unwrap().clone()
     };
     ui.add(egui::Image::from_texture(&tex));
+}
+
+fn hash_key(parts: &[&[u8]]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn crop_bytes(c: &CropScale) -> Vec<u8> {
+    [c.x, c.y, c.scale]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect()
+}
+
+/// A line drawing of the target: white edges (strongest on the face), transparent elsewhere.
+fn make_contour(settings: &GenerationSettings, side: u32) -> egui::ColorImage {
+    let target = settings
+        .target_crop_scale
+        .apply(&settings.get_raw_target(), side);
+    let mask = settings.target_mask(side);
+    let s = side as usize;
+    let lum: Vec<f32> = target
+        .pixels()
+        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+        .collect();
+    let m: Vec<f32> = mask.pixels().map(|p| p[0] as f32 / 255.0).collect();
+    // soften fine detail (hair, skin texture) so mostly the main features remain
+    let blur = |v: &[f32]| -> Vec<f32> {
+        let mut out = v.to_vec();
+        for y in 1..s - 1 {
+            for x in 1..s - 1 {
+                let mut sum = 0.0;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        sum += v[(y + dy - 1) * s + (x + dx - 1)];
+                    }
+                }
+                out[y * s + x] = sum / 9.0;
+            }
+        }
+        out
+    };
+    let lum = blur(&blur(&lum));
+    let sobel = |v: &[f32], x: usize, y: usize| -> f32 {
+        let g =
+            |dx: isize, dy: isize| v[(y as isize + dy) as usize * s + (x as isize + dx) as usize];
+        let gx = -g(-1, -1) - 2.0 * g(-1, 0) - g(-1, 1) + g(1, -1) + 2.0 * g(1, 0) + g(1, 1);
+        let gy = -g(-1, -1) - 2.0 * g(0, -1) - g(1, -1) + g(-1, 1) + 2.0 * g(0, 1) + g(1, 1);
+        (gx * gx + gy * gy).sqrt()
+    };
+    let mut pixels = vec![egui::Color32::TRANSPARENT; s * s];
+    for y in 1..s - 1 {
+        for x in 1..s - 1 {
+            // inner features (eyes, mouth, hair line), only where the face is
+            let inner = ((sobel(&lum, x, y) - 70.0) * 2.0).clamp(0.0, 255.0)
+                * (m[y * s + x] * 1.5 - 0.3).clamp(0.0, 1.0);
+            // the outline of the head itself
+            let outline = ((sobel(&m, x, y) - 0.35) * 500.0).clamp(0.0, 255.0);
+            let a = inner.max(outline).min(255.0) as u8;
+            if a > 0 {
+                pixels[y * s + x] = egui::Color32::from_white_alpha(a);
+            }
+        }
+    }
+    egui::ColorImage::new([s, s], pixels)
+}
+
+/// Lets the user turn only part of the source into the target, by dragging an outline of
+/// the target over the source.
+fn placement_gui(
+    ui: &mut egui::Ui,
+    source_img: &SourceImg,
+    settings: &mut GenerationSettings,
+    cache: &mut GuiImageCache,
+    max_w: f32,
+) {
+    let mut enabled = settings.placement.is_some();
+    if ui
+        .checkbox(&mut enabled, "only obamify part of the image")
+        .on_hover_text("drag the outline to choose which part becomes obama")
+        .changed()
+    {
+        settings.placement = enabled.then(Placement::centered);
+        cache.overlap_preview = None;
+    }
+    let Some(mut placement) = settings.placement else {
+        return;
+    };
+    let before = placement;
+
+    // big preview of the (cropped) source
+    let src_key = hash_key(&[
+        &(source_img.as_raw().as_ptr() as usize).to_le_bytes(),
+        &source_img.width().to_le_bytes(),
+        &source_img.height().to_le_bytes(),
+        &crop_bytes(&settings.source_crop_scale),
+    ]);
+    if cache
+        .placement_source
+        .as_ref()
+        .is_none_or(|(k, _)| *k != src_key)
+    {
+        let side = 320;
+        let img = settings.source_crop_scale.apply(source_img, side);
+        let tex = ui.ctx().load_texture(
+            "placement_source",
+            egui::ColorImage::from_rgb([side as usize, side as usize], img.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
+        cache.placement_source = Some((src_key, tex));
+    }
+    let target_raw = settings.get_raw_target();
+    let contour_key = hash_key(&[
+        &(target_raw.as_raw().len()).to_le_bytes(),
+        &target_raw.as_raw()[..target_raw.as_raw().len().min(4096)],
+        &crop_bytes(&settings.target_crop_scale),
+    ]);
+    if cache
+        .contour
+        .as_ref()
+        .is_none_or(|(k, _)| *k != contour_key)
+    {
+        let tex = ui.ctx().load_texture(
+            "placement_contour",
+            make_contour(settings, 256),
+            egui::TextureOptions::LINEAR,
+        );
+        cache.contour = Some((contour_key, tex));
+    }
+
+    let view = max_w.min(320.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(view, view), egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    if let Some((_, tex)) = &cache.placement_source {
+        painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
+    }
+
+    // move by dragging (or clicking), resize with the scroll wheel / pinch
+    if response.dragged() {
+        let d = response.drag_delta() / view;
+        placement.cx += d.x;
+        placement.cy += d.y;
+    } else if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            placement.cx = (pos.x - rect.left()) / view;
+            placement.cy = (pos.y - rect.top()) / view;
+        }
+    }
+    if response.hovered() {
+        // pinch on a trackpad, or ⌘/ctrl + scroll
+        placement.size *= ui.input(|i| i.zoom_delta());
+    }
+
+    let box_side = placement.size * view;
+    let center = rect.min + egui::vec2(placement.cx, placement.cy) * view;
+    let box_rect = egui::Rect::from_center_size(center, egui::vec2(box_side, box_side));
+    if let Some((_, tex)) = &cache.contour {
+        // dark shadow first so the white lines show up on bright images too
+        for off in [egui::vec2(1.5, 1.5), egui::vec2(-1.0, -1.0)] {
+            painter.image(
+                tex.id(),
+                box_rect.translate(off),
+                uv,
+                egui::Color32::from_black_alpha(170),
+            );
+        }
+        let glow = if response.hovered() || response.dragged() {
+            egui::Color32::from_rgb(255, 235, 120)
+        } else {
+            egui::Color32::WHITE
+        };
+        painter.image(tex.id(), box_rect, uv, glow);
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(if response.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    }
+
+    let slider_w = ui.available_width().min(260.0);
+    ui.add_sized(
+        [slider_w, 20.0],
+        egui::Slider::new(&mut placement.size, 0.08..=1.5)
+            .show_value(false)
+            .text("size"),
+    );
+    ui.label(
+        egui::RichText::new("drag the outline onto a face. pinch (or ⌘ + scroll) or use the slider to resize. only that part becomes obama, made from the pixels around it.")
+            .small()
+            .weak(),
+    );
+
+    placement.clamp();
+    if placement != before {
+        settings.placement = Some(placement);
+        cache.overlap_preview = None;
+    }
 }
 
 fn image_crop_gui(

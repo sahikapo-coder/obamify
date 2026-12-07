@@ -104,6 +104,8 @@ struct FrameSolver {
     proximity_importance: i64,
     /// assignments[target index] = source index
     assignments: Vec<usize>,
+    /// With a placement the target depends on each frame (the rest of the frame stays as is).
+    placed: Option<GenerationSettings>,
     rng: frand::Rand,
 }
 
@@ -120,6 +122,7 @@ impl FrameSolver {
             proximity_importance: (settings.proximity_importance as f32
                 / (settings.sidelen as f32 / 128.0)) as i64,
             assignments: (0..n).collect(),
+            placed: settings.placement.is_some().then(|| settings.clone()),
             rng: frand::Rand::with_seed(12345),
         })
     }
@@ -179,7 +182,19 @@ impl FrameSolver {
         swaps_made
     }
 
-    fn solve(&mut self, source: &[(u8, u8, u8)], first: bool, cancel: &AtomicBool) -> Vec<u8> {
+    fn solve(
+        &mut self,
+        frame: &image::RgbImage,
+        source: &[(u8, u8, u8)],
+        first: bool,
+        cancel: &AtomicBool,
+    ) -> Vec<u8> {
+        if let Some(settings) = &self.placed {
+            if let Ok((target, weights)) = settings.get_target_for_source(frame) {
+                self.target_pixels = target.pixels().map(|p| (p[0], p[1], p[2])).collect();
+                self.weights = weights;
+            }
+        }
         let mut pixels = self.pixels_for(source);
         if first {
             let mut max_dist = self.sidelen;
@@ -240,7 +255,7 @@ fn run(
         }
         let cropped = settings.source_crop_scale.apply(&frame, side);
         let source: Vec<(u8, u8, u8)> = cropped.pixels().map(|p| (p[0], p[1], p[2])).collect();
-        let out = solver.solve(&source, frame_idx == 0, cancel);
+        let out = solver.solve(&cropped, &source, frame_idx == 0, cancel);
         writer.write_frame(&out)?;
         frame_idx += 1;
 

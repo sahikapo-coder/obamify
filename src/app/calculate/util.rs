@@ -62,7 +62,7 @@ pub(crate) fn get_images(
         .map(|p| (p[0], p[1], p[2]))
         .collect::<Vec<_>>();
 
-    let (target, weights) = settings.get_target()?;
+    let (target, weights) = settings.get_target_for_source(&source)?;
     let target_pixels = target
         .pixels()
         .map(|p| (p[0], p[1], p[2]))
@@ -116,6 +116,34 @@ impl CropScale {
     }
 }
 
+/// Where the target (Obama) goes when only part of the source should be transformed.
+/// All values are fractions of the (cropped, square) source image.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Placement {
+    pub cx: f32,
+    pub cy: f32,
+    pub size: f32,
+}
+
+impl Placement {
+    pub fn centered() -> Self {
+        Self {
+            cx: 0.5,
+            cy: 0.45,
+            size: 0.5,
+        }
+    }
+
+    pub fn clamp(&mut self) {
+        self.size = self.size.clamp(0.08, 1.5);
+        self.cx = self.cx.clamp(0.0, 1.0);
+        self.cy = self.cy.clamp(0.0, 1.0);
+    }
+}
+
+/// Colour-match weight for pixels outside the placed target (they should mostly stay put).
+const OUTSIDE_PLACEMENT_WEIGHT: f32 = 128.0;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Algorithm {
     Optimal,
@@ -134,6 +162,9 @@ pub struct GenerationSettings {
     custom_target: Option<(u32, u32, Vec<u8>)>,
     pub target_crop_scale: CropScale,
     pub source_crop_scale: CropScale,
+    /// When set, only this part of the source is turned into the target.
+    #[serde(default)]
+    pub placement: Option<Placement>,
 }
 
 pub type SourceImg = image::RgbImage;
@@ -149,22 +180,97 @@ impl GenerationSettings {
             custom_target: None,
             target_crop_scale: CropScale::identity(),
             source_crop_scale: CropScale::identity(),
+            placement: None,
         }
     }
 
     pub fn get_target(&self) -> Result<(SourceImg, Vec<i64>), Box<dyn std::error::Error>> {
+        self.get_target_sized(self.sidelen)
+    }
+
+    fn get_target_sized(
+        &self,
+        side: u32,
+    ) -> Result<(SourceImg, Vec<i64>), Box<dyn std::error::Error>> {
         let target = self.get_raw_target();
-        let target = self.target_crop_scale.apply(&target, self.sidelen);
+        let target = self.target_crop_scale.apply(&target, side);
         let weights = if self.custom_target.is_some() {
-            vec![255; (self.sidelen * self.sidelen) as usize] // uniform weights
+            vec![255; (side * side) as usize] // uniform weights
         } else {
-            let target_weights =
-                image::load_from_memory(include_bytes!("weights256.png"))?.to_rgb8();
-            let target_weights = self.target_crop_scale.apply(&target_weights, self.sidelen);
-            load_weights(target_weights)
+            load_weights(self.target_mask(side))
+        };
+        Ok((target, weights))
+    }
+
+    /// Which parts of the target matter (white = the face). Custom targets use a soft oval.
+    pub(crate) fn target_mask(&self, side: u32) -> SourceImg {
+        if self.custom_target.is_some() {
+            let mut mask = SourceImg::new(side, side);
+            let c = side as f32 / 2.0;
+            for (x, y, p) in mask.enumerate_pixels_mut() {
+                let dx = (x as f32 + 0.5 - c) / c;
+                let dy = (y as f32 + 0.5 - c) / c;
+                let r = (dx * dx + dy * dy).sqrt();
+                let v = ((1.0 - r) / 0.2).clamp(0.0, 1.0);
+                let v = (v * 255.0) as u8;
+                *p = image::Rgb([v, v, v]);
+            }
+            mask
+        } else {
+            let weights = image::load_from_memory(include_bytes!("weights256.png"))
+                .unwrap()
+                .to_rgb8();
+            self.target_crop_scale.apply(&weights, side)
+        }
+    }
+
+    /// The target to aim for when transforming `source` (already cropped to a square).
+    /// Without a placement this is just the target image. With one, it is the source itself
+    /// with the target blended in at the chosen spot, so only that part changes.
+    pub fn get_target_for_source(
+        &self,
+        source: &SourceImg,
+    ) -> Result<(SourceImg, Vec<i64>), Box<dyn std::error::Error>> {
+        let side = source.width();
+        let Some(placement) = self.placement else {
+            return self.get_target_sized(side);
         };
 
-        Ok((target, weights))
+        let box_side = ((placement.size * side as f32).round() as u32).clamp(4, side * 2);
+        let target = self
+            .target_crop_scale
+            .apply(&self.get_raw_target(), box_side);
+        let mask = self.target_mask(box_side);
+
+        let x0 = (placement.cx * side as f32 - box_side as f32 / 2.0).round() as i64;
+        let y0 = (placement.cy * side as f32 - box_side as f32 / 2.0).round() as i64;
+
+        let mut out = source.clone();
+        let mut weights = vec![OUTSIDE_PLACEMENT_WEIGHT as i64; (side * side) as usize];
+        for by in 0..box_side {
+            for bx in 0..box_side {
+                let (x, y) = (x0 + bx as i64, y0 + by as i64);
+                if x < 0 || y < 0 || x >= side as i64 || y >= side as i64 {
+                    continue;
+                }
+                let (x, y) = (x as u32, y as u32);
+                let m = mask.get_pixel(bx, by)[0] as f32 / 255.0;
+                if m <= 0.0 {
+                    continue;
+                }
+                let s = *source.get_pixel(x, y);
+                let t = target.get_pixel(bx, by);
+                let mix = |a: u8, b: u8| (a as f32 * (1.0 - m) + b as f32 * m).round() as u8;
+                out.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([mix(s[0], t[0]), mix(s[1], t[1]), mix(s[2], t[2])]),
+                );
+                weights[(y * side + x) as usize] =
+                    (OUTSIDE_PLACEMENT_WEIGHT + (255.0 - OUTSIDE_PLACEMENT_WEIGHT) * m) as i64;
+            }
+        }
+        Ok((out, weights))
     }
 
     pub(crate) fn get_raw_target(&self) -> SourceImg {
